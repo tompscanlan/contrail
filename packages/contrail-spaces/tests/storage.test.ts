@@ -107,6 +107,23 @@ describe("Spaces storage boundaries", () => {
     ).toBe(false);
   });
 
+  it("advances the checkpoint only forward, in one statement", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, projection);
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
+    const rev = async () => (await getSpaceWatch(db, space))?.spaceRev;
+    await advanceSpaceRev(db, watch, { spaceRev: "3m22222222223" });
+    expect(await rev()).toBe("3m22222222223");
+    await advanceSpaceRev(db, watch, { spaceRev: "3m22222222222" });
+    expect(await rev()).toBe("3m22222222223");
+    await advanceSpaceRev(db, watch, { spaceRev: "3m22222222223" });
+    await advanceSpaceRev(db, watch, { spaceRev: "3m22222222224" });
+    expect(await rev()).toBe("3m22222222224");
+    // Another generation's checkpoint is not this one's.
+    expect(await advanceSpaceRev(db, { ...watch, generation: 2 }, { spaceRev: "3m22222222225" })).toBe(true);
+    expect(await rev()).toBe("3m22222222224");
+  });
+
   it("derives deterministic per-generation notify tokens without database writes", async () => {
     const encryptionKey = await generateCredentialEncryptionKey();
     const otherKey = await generateCredentialEncryptionKey();

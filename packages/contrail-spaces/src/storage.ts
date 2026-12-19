@@ -1557,6 +1557,28 @@ export async function advanceSpaceRev(
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   input: { spaceRev: string; prevSpaceRev?: string; contiguousOnly?: boolean },
 ): Promise<boolean> {
+  if (!input.contiguousOnly) {
+    // Only ever forward, decided by the row itself: one statement, however
+    // many writers advance it at once. A missing row, or one already at or
+    // past `spaceRev`, changes nothing, which is the answer either way.
+    await db
+      .prepare(
+        `UPDATE spaces_watches SET space_rev = ?, updated_at = ?
+       WHERE space_uri = ? AND generation = ?
+         AND (space_rev IS NULL
+           OR (length(space_rev), space_rev) < (length(CAST(? AS TEXT)), CAST(? AS TEXT)))`,
+      )
+      .bind(
+        input.spaceRev,
+        Date.now(),
+        watch.spaceUri,
+        watch.generation,
+        input.spaceRev,
+        input.spaceRev,
+      )
+      .run();
+    return true;
+  }
   const readCurrent = () =>
     db
       .prepare(
