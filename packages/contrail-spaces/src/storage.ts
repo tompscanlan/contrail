@@ -13,7 +13,7 @@ import {
   type EncryptedValue,
 } from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
-import { anonymousGuard, denialStatements, type AnonymousFence } from "./anonymous";
+import { anonymousGuard, denialStatements, writerClock, type AnonymousFence } from "./anonymous";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
 import { isSpacePolicyKind, type SpacePolicyKind } from "./policy";
 
@@ -1185,6 +1185,10 @@ function asBytes(value: unknown, name: string): Uint8Array {
   throw new Error(`Invalid ${name} bytes in Space checkpoint`);
 }
 
+function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
+  return left.length === right.length && left.every((byte, index) => byte === right[index]);
+}
+
 function rowToRepo(row: Record<string, unknown>): SpaceRepoState {
   return {
     spaceUri: String(row.space_uri),
@@ -1198,18 +1202,23 @@ function rowToRepo(row: Record<string, unknown>): SpaceRepoState {
   };
 }
 
-export async function listRepoStates(
+const repoStatesStatement = (
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
-): Promise<SpaceRepoState[]> {
-  const rows = await db
+) =>
+  db
     .prepare(
       `SELECT space_uri, space_generation, repo_did, pds_url,
             rev, lt_hash, commit_hash, incomplete
      FROM spaces_repo_state WHERE space_uri = ? AND space_generation = ?`,
     )
-    .bind(watch.spaceUri, watch.generation)
-    .all<Record<string, unknown>>();
+    .bind(watch.spaceUri, watch.generation);
+
+export async function listRepoStates(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<SpaceRepoState[]> {
+  const rows = await repoStatesStatement(db, watch).all<Record<string, unknown>>();
   return (rows.results ?? []).map(rowToRepo);
 }
 
@@ -1352,23 +1361,138 @@ export async function watchesWhole(
   });
 }
 
-export async function listRepoFailures(
+const repoFailuresStatement = (
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
-): Promise<SpaceRepoFailure[]> {
-  const rows = await db
+) =>
+  db
     .prepare(
       `SELECT repo_did, failures, retry_after, last_error FROM spaces_repo_failures
      WHERE space_uri = ? AND space_generation = ?`,
     )
-    .bind(watch.spaceUri, watch.generation)
-    .all<Record<string, unknown>>();
-  return (rows.results ?? []).map((row) => ({
-    repoDid: String(row.repo_did),
-    failures: Number(row.failures),
-    retryAfter: Number(row.retry_after),
-    lastError: String(row.last_error),
-  }));
+    .bind(watch.spaceUri, watch.generation);
+
+const rowToFailure = (row: Record<string, unknown>): SpaceRepoFailure => ({
+  repoDid: String(row.repo_did),
+  failures: Number(row.failures),
+  retryAfter: Number(row.retry_after),
+  lastError: String(row.last_error),
+});
+
+export async function listRepoFailures(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<SpaceRepoFailure[]> {
+  const rows = await repoFailuresStatement(db, watch).all<Record<string, unknown>>();
+  return (rows.results ?? []).map(rowToFailure);
+}
+
+/** Independent reads as one query where the database can answer them from one
+ * read transaction: D1's `batch`, or an adapter's `readBatch`. Anywhere else
+ * they run one after another, as separate calls always did. The statements
+ * must read only; none may depend on another's answer. */
+export async function readMany(
+  db: Database,
+  statements: readonly Statement[],
+): Promise<Record<string, unknown>[][]> {
+  let results: { results?: unknown }[] | undefined;
+  if (db.dialect === undefined) results = await db.batch([...statements]);
+  else if (typeof db.readBatch === "function") results = await db.readBatch([...statements]);
+  if (
+    results &&
+    results.length === statements.length &&
+    results.every((result) => Array.isArray(result?.results))
+  )
+    return results.map((result) => result.results as Record<string, unknown>[]);
+  const rows: Record<string, unknown>[][] = [];
+  for (const statement of statements)
+    rows.push(((await statement.all<Record<string, unknown>>()).results ?? []) as Record<string, unknown>[]);
+  return rows;
+}
+
+/** A Space's repo states and failing writers, read together. */
+export async function listRepoStatesAndFailures(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<{ states: SpaceRepoState[]; failures: SpaceRepoFailure[] }> {
+  const [states, failures] = await readMany(db, [
+    repoStatesStatement(db, watch),
+    repoFailuresStatement(db, watch),
+  ]);
+  return { states: states.map(rowToRepo), failures: failures.map(rowToFailure) };
+}
+
+/** What a reconcile pass reads once its writers have been synced, to decide
+ * whether the Space is complete: the watch, the failing writers, the
+ * authority's checkpoint, and for an anonymous grant also every writer's
+ * state, the writer clock and the policy the public checkpoint was verified
+ * against. One query where the database allows it, so all of it is one moment;
+ * the clock comes before the states it guards, as it always did, and an
+ * approval is still decided by one statement that compares the clock. */
+export async function readSyncTail(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation" | "authorityDid">,
+  direct: boolean,
+) {
+  const key = { spaceUri: watch.spaceUri, generation: watch.generation };
+  const read = async () => {
+    const statements = [
+      db.prepare(`SELECT ${WATCH_COLUMNS} FROM spaces_watches WHERE space_uri = ?`).bind(watch.spaceUri),
+      repoFailuresStatement(db, watch),
+      ...(direct
+        ? [
+            db
+              .prepare(`SELECT token FROM spaces_writer_clock WHERE space_uri = ? AND generation = ?`)
+              .bind(watch.spaceUri, watch.generation),
+            repoStatesStatement(db, watch),
+            db
+              .prepare(
+                `SELECT repo_rev, repo_hash, policy_cid FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`,
+              )
+              .bind(watch.spaceUri, watch.generation),
+          ]
+        : [
+            db
+              .prepare(
+                `SELECT space_uri, space_generation, repo_did, pds_url,
+                  rev, lt_hash, commit_hash, incomplete
+                 FROM spaces_repo_state WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
+              )
+              .bind(watch.spaceUri, watch.generation, watch.authorityDid),
+          ]),
+    ];
+    return readMany(db, statements);
+  };
+  let rows = await read();
+  let token: string | null = null;
+  if (direct) {
+    token = rows[2][0] ? String(rows[2][0].token) : null;
+    // A projection from before the clock existed: make one (never reset an
+    // existing one), then read everything again behind it.
+    if (token === null) {
+      token = (await writerClock(db, key.spaceUri, key.generation))?.token ?? null;
+      rows = await read();
+      token = rows[2][0] ? String(rows[2][0].token) : token;
+    }
+  }
+  const states = (direct ? rows[3] : rows[2]).map(rowToRepo);
+  const authority = states.find((state) => state.repoDid === watch.authorityDid) ?? null;
+  const checkpoint = direct ? rows[4][0] : undefined;
+  return {
+    watch: rows[0][0] ? rowToWatch(rows[0][0]) : null,
+    failures: rows[1].map(rowToFailure),
+    authority,
+    states: direct ? states : null,
+    clock: token,
+    /** The policy the stored authority checkpoint was verified against, only
+     * if that checkpoint is the one the authority's state names. */
+    checkpointPolicy:
+      checkpoint && authority && checkpoint.repo_hash != null &&
+      String(checkpoint.repo_rev) === authority.rev &&
+      sameBytes(asBytes(checkpoint.repo_hash, "commit hash"), authority.commitHash)
+        ? ((checkpoint.policy_cid as string | null) ?? null)
+        : null,
+  };
 }
 
 /** A newly issued higher revision is known uncertainty, even when the

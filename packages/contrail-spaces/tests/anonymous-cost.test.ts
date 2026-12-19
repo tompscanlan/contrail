@@ -248,10 +248,10 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
 
     // The ceiling a regression must not pass. Lower these when a cut lands.
     expect(summary(init)).toEqual({ queries: 4, statements: 26 });
-    expect(summary(cold)).toEqual({ queries: 40, statements: 52 });
+    expect(summary(cold)).toEqual({ queries: 33, statements: 51 });
     expect(summary(warm)).toEqual({ queries: 5, statements: 5 });
-    expect(summary(renewal)).toEqual({ queries: 28, statements: 34 });
-    expect(summary(isolated)).toEqual({ queries: 29, statements: 35 });
+    expect(summary(renewal)).toEqual({ queries: 22, statements: 33 });
+    expect(summary(isolated)).toEqual({ queries: 23, statements: 34 });
     expect(renewalRequests).toHaveLength(6);
   }, 120_000);
 });

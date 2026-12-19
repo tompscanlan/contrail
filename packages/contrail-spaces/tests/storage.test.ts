@@ -15,6 +15,7 @@ import {
   listConnectedSpaceWatches,
   loadAccessLease,
   loadCredential,
+  readSyncTail,
   rediscoverSpace,
   renewSyncLease,
   saveAccessLease,
@@ -122,6 +123,20 @@ describe("Spaces storage boundaries", () => {
     // Another generation's checkpoint is not this one's.
     expect(await advanceSpaceRev(db, { ...watch, generation: 2 }, { spaceRev: "3m22222222225" })).toBe(true);
     expect(await rev()).toBe("3m22222222224");
+  });
+
+  it("reads what a pass needs at its end together, and makes the writer clock only when there is none", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, projection);
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
+    const quiet = await readSyncTail(db, watch, false);
+    expect(quiet).toMatchObject({ watch: { spaceUri: space }, failures: [], authority: null, clock: null });
+    expect((await db.prepare("SELECT COUNT(*) AS n FROM spaces_writer_clock").first<{ n: number }>())?.n).toBe(0);
+    // A projection from before the clock existed gets one, once.
+    const first = await readSyncTail(db, watch, true);
+    expect(first.clock).toEqual(expect.any(String));
+    expect(first.states).toEqual([]);
+    expect((await readSyncTail(db, watch, true)).clock).toBe(first.clock);
   });
 
   it("derives deterministic per-generation notify tokens without database writes", async () => {

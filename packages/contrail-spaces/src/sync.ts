@@ -26,7 +26,7 @@ import {
   type SpaceOrders,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
-import { approveDirect, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, writerClock, type DirectAttempt } from "./anonymous";
+import { approveDirect, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, type DirectAttempt } from "./anonymous";
 import {
   authorizeSpaceSync,
   describeFailure,
@@ -58,12 +58,12 @@ import {
   hideDeletedSpace,
   invalidateRevokedCredential,
   listDueWatches,
-  listRepoFailures,
   markAuthoritySynced,
   certifiedAuthority,
   renewableAuthority,
-  listRepoStates,
+  listRepoStatesAndFailures,
   loadCredential,
+  readSyncTail,
   purgeSpaceGeneration,
   recordRepoFailure,
   releaseSyncLease,
@@ -1032,7 +1032,7 @@ export class SpacesSyncEngine {
     watch: SpaceWatch,
     direct: DirectPass,
     token: string,
-    authority: SpaceRepoState,
+    checkpointCid: string | null,
   ) {
     let verified;
     try {
@@ -1045,7 +1045,7 @@ export class SpacesSyncEngine {
       return;
     }
     if (!verified.decision.publicRead || verified.cid !== direct.cid ||
-        (await checkpointPolicy(this.db, authority))?.policy_cid !== direct.cid) {
+        checkpointCid !== direct.cid) {
       await denyPublic(this.db, watch.spaceUri, watch.generation);
       return;
     }
@@ -1143,18 +1143,9 @@ export class SpacesSyncEngine {
         watch = refreshed;
       }
       const targets = new Map<string, { rev: string; hash: Uint8Array }>();
-      const local = new Map(
-        (await listRepoStates(this.db, watch)).map((state) => [
-          state.repoDid,
-          state,
-        ]),
-      );
-      const failures = new Map(
-        (await listRepoFailures(this.db, watch)).map((failure) => [
-          failure.repoDid,
-          failure,
-        ]),
-      );
+      const view = await listRepoStatesAndFailures(this.db, watch);
+      const local = new Map(view.states.map((state) => [state.repoDid, state]));
+      const failures = new Map(view.failures.map((failure) => [failure.repoDid, failure]));
       const preferred = options.preferredRepo;
       const attempted = new Set<string>();
       const seenActiveWriters = new Set<string>();
@@ -1325,8 +1316,9 @@ export class SpacesSyncEngine {
         // A successful fetch can still be behind the listing. Never skip that
         // target on the next pass. Failed writers already have a retry queue.
         if (pageRev && !pass.unfinished && pageRev !== watch.spaceRev) {
-          const states = new Map((await listRepoStates(this.db, watch)).map(s => [s.repoDid, s]));
-          const retry = new Set((await listRepoFailures(this.db, watch)).map(f => f.repoDid));
+          const checked = await listRepoStatesAndFailures(this.db, watch);
+          const states = new Map(checked.states.map(s => [s.repoDid, s]));
+          const retry = new Set(checked.failures.map(f => f.repoDid));
           for (const entry of latestByRepo.values()) {
             if (entry.$type !== "com.atproto.space.defs#repoWrite" || retry.has(entry.repo)) continue;
             const state = states.get(entry.repo);
@@ -1385,18 +1377,17 @@ export class SpacesSyncEngine {
       if (pass.halted) return;
 
       const now = Date.now();
-      const latestWatch = await getSpaceWatch(this.db, watch.spaceUri);
-      const remainingFailures = await listRepoFailures(this.db, watch);
+      // Read together, and the clock before the states it covers: an approval
+      // below is decided by one statement that compares the clock again.
+      const tail = await readSyncTail(this.db, watch, Boolean(direct));
+      const { watch: latestWatch, failures: remainingFailures, authority } = tail;
       // An anonymous grant requires the full set of verified targets. Read
       // the token before comparing; a concurrent commit invalidates approval.
       // Cover both this caller's issuance and the credential used for this pass.
       // Only an already certified incremental cursor can stand in for an
       // unchanged authority absent from the listing.
       const issuedRev = direct?.transport.spaceRev ?? transport.spaceRev;
-      const clock = direct ? await writerClock(this.db, spaceUri, watch.generation) : null;
-      const states = direct ? await listRepoStates(this.db, watch) : null;
-      const authority = states ? states.find(state => state.repoDid === watch.authorityDid)
-        : await getRepoState(this.db, watch, watch.authorityDid);
+      const { clock, states } = tail;
       const target = targets.get(watch.authorityDid) ??
         (!full && !attempted.has(watch.authorityDid) && prior ? { rev: prior.rev, hash: prior.commitHash } : undefined);
       const processed = listedRev ?? (!full ? watch.spaceRev : null);
@@ -1407,7 +1398,8 @@ export class SpacesSyncEngine {
           rev => !rev || !revBefore(processed, rev)) &&
         !remainingFailures.some(f => f.repoDid === watch.authorityDid) &&
         authority && target && target.rev === authority.rev && bytesEqual(target.hash, authority.commitHash) &&
-        (!verifiedPolicy || (await checkpointPolicy(this.db, authority))?.policy_cid === verifiedPolicy);
+        (!verifiedPolicy || (direct ? tail.checkpointPolicy
+          : (await checkpointPolicy(this.db, authority))?.policy_cid) === verifiedPolicy);
       if (complete && authority && processed)
         await markAuthoritySynced(this.db, watch, startedAt, processed, authority);
       if (complete && authority && states && !remainingFailures.length) {
@@ -1415,7 +1407,8 @@ export class SpacesSyncEngine {
           const target = targets.get(state.repoDid);
           return target && target.rev === state.rev && bytesEqual(target.hash, state.commitHash);
         })) {
-          if (direct && clock) await this.approveDirectSet(watch, direct, clock.token, authority);
+          if (direct && clock)
+            await this.approveDirectSet(watch, direct, clock, tail.checkpointPolicy);
         }
       }
       const earliestRetryAt = remainingFailures.reduce(
