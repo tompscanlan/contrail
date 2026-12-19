@@ -14,21 +14,24 @@ export interface DirectAttempt extends AnonymousFence {
 }
 
 /** Reserve before contacting the authority. Only the attempt changes here:
- * a previous approval keeps its original expiry, even if renewal fails. */
+ * a previous approval keeps its original expiry, even if renewal fails. The
+ * epoch comes back with the reservation, one query. (A denial after it is
+ * read is still caught: every write of this attempt compares the epoch.) */
 export async function beginDirect(
   db: Database,
   space: string,
   generation: number,
 ): Promise<DirectAttempt> {
   const attempt = crypto.randomUUID();
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO spaces_direct_grants (space_uri, generation, attempt)
-    VALUES (?, ?, ?) ON CONFLICT(space_uri, generation) DO UPDATE SET attempt = excluded.attempt`,
+    VALUES (?, ?, ?) ON CONFLICT(space_uri, generation) DO UPDATE SET attempt = excluded.attempt
+    RETURNING COALESCE((SELECT epoch FROM spaces_anonymous WHERE space_uri = ? AND generation = ?), 0) AS epoch`,
     )
-    .bind(space, generation, attempt)
-    .run();
-  return { ...(await anonymousFence(db, space, generation)), attempt };
+    .bind(space, generation, attempt, space, generation)
+    .first<{ epoch: number }>();
+  return { generation, epoch: Number(row?.epoch ?? 0), attempt };
 }
 
 export async function anonymousFence(

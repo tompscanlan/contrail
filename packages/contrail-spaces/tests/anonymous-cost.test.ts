@@ -247,11 +247,20 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
     report("renewal on a new isolate", isolated);
 
     // The ceiling a regression must not pass. Lower these when a cut lands.
-    expect(summary(init)).toEqual({ queries: 4, statements: 26 });
-    expect(summary(cold)).toEqual({ queries: 33, statements: 51 });
-    expect(summary(warm)).toEqual({ queries: 5, statements: 5 });
-    expect(summary(renewal)).toEqual({ queries: 22, statements: 33 });
-    expect(summary(isolated)).toEqual({ queries: 23, statements: 34 });
-    expect(renewalRequests).toHaveLength(6);
+    expect({
+      init: summary(init),
+      cold: summary(cold),
+      warm: summary(warm),
+      renewal: summary(renewal),
+      isolate: summary(isolated),
+      renewalRequests: renewalRequests.length,
+    }).toEqual({
+      init: { queries: 4, statements: 26 },
+      cold: { queries: 30, statements: 49 },
+      warm: { queries: 5, statements: 5 },
+      renewal: { queries: 19, statements: 31 },
+      isolate: { queries: 20, statements: 32 },
+      renewalRequests: 6,
+    });
   }, 120_000);
 });

@@ -583,7 +583,22 @@ export async function updateWatch(
     expectedGeneration?: number;
     expectedStatus?: WatchStatus;
   },
+  /** Statements to commit in the same transaction, before the update. */
+  alongside: Statement[] = [],
 ): Promise<void> {
+  const statements = await updateWatchStatements(db, spaceUri, input);
+  if (!statements.length) return;
+  if (statements.length === 1 && !alongside.length) await statements[0].run();
+  else await db.batch([...alongside, ...statements]);
+}
+
+/** The statements `updateWatch` commits together, for a caller that has
+ * more to commit in the same transaction. */
+export async function updateWatchStatements(
+  db: Database,
+  spaceUri: string,
+  input: Parameters<typeof updateWatch>[2],
+): Promise<Statement[]> {
   const sets: string[] = [];
   const bindings: unknown[] = [];
   if (input.registrationExpiresAt !== undefined) {
@@ -639,15 +654,12 @@ export async function updateWatch(
       `UPDATE spaces_watches SET ${sets.join(", ")} WHERE ${guards.join(" AND ")}`,
     )
     .bind(...bindings);
-  if (input.anonymous) {
-    await db.batch([
-      ...anonymousGuard(db, spaceUri, input.anonymous),
-      update,
-    ]);
-  } else if (input.status === "paused" || input.publicRead === false) {
+  if (input.anonymous) return [...anonymousGuard(db, spaceUri, input.anonymous), update];
+  if (input.status === "paused" || input.publicRead === false) {
     const generation = input.expectedGeneration ?? (await getSpaceWatch(db, spaceUri))?.generation;
-    if (generation !== undefined) await db.batch([...denialStatements(db, spaceUri, generation), update]);
-  } else await update.run();
+    return generation !== undefined ? [...denialStatements(db, spaceUri, generation), update] : [];
+  }
+  return [update];
 }
 
 function credentialContext(spaceUri: string, generation: number): string {
@@ -693,6 +705,8 @@ export async function saveCredential(
     anonymous?: AnonymousFence;
     /** A personal exchange need not replace a healthy shared transport. */
     replaceBefore?: number;
+    /** More statements for the same transaction, after the credential. */
+    then?: Statement[];
   },
 ): Promise<void> {
   const encrypted = await encryptJson(
@@ -726,7 +740,8 @@ export async function saveCredential(
       input.generation,
       ...(input.replaceBefore === undefined ? [] : [input.replaceBefore]),
     );
-  if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), save]);
+  if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), save, ...(input.then ?? [])]);
+  else if (input.then?.length) await db.batch([save, ...input.then]);
   else await save.run();
 }
 

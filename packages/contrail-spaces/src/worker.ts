@@ -55,6 +55,7 @@ import {
   saveCredential,
   spaceNotifyToken,
   updateWatch,
+  updateWatchStatements,
   verifyNotifyToken,
   watchesWhole,
   type SpaceWatch,
@@ -1642,17 +1643,31 @@ export function createSpacesWorker<
         // Record verified policy loss before any fallible credential or
         // personal lease write, including a concurrent viewer revocation.
         if (!decision.publicRead) await denyPublic(db, parsed.uri, targetGeneration);
-        if (fence && (await anonymousFence(db, parsed.uri, targetGeneration)).epoch !== fence.epoch) throw notPublic();
-        const watch =
-          input.rediscover === true
-            ? await rediscoverSpace(db, parsed.uri, { ...decision, expectedGeneration: targetGeneration })
-            : await ensureSpaceWatch(db, {
-                spaceUri: parsed.uri,
-                expectedGeneration: targetGeneration,
-                policy: decision.policy,
-                publicRead: decision.publicRead,
-                anonymous: fence,
-              });
+        let watch;
+        try {
+          watch =
+            input.rediscover === true
+              ? await rediscoverSpace(db, parsed.uri, { ...decision, expectedGeneration: targetGeneration })
+              : await ensureSpaceWatch(db, {
+                  spaceUri: parsed.uri,
+                  expectedGeneration: targetGeneration,
+                  policy: decision.policy,
+                  publicRead: decision.publicRead,
+                  anonymous: fence,
+                });
+        } catch (error) {
+          // The write compares the denial count in its own transaction, so a
+          // denial since this attempt began stops it there. That, and nothing
+          // else, is the one answer of a Space that is not public.
+          if (fence) {
+            const denied = await anonymousFence(db, parsed.uri, targetGeneration).then(
+              (current) => current.epoch !== fence.epoch,
+              () => false,
+            );
+            if (denied) throw notPublic();
+          }
+          throw error;
+        }
         if (watch.policy !== decision.policy) {
           throw new SpacesRuntimeError(
             "PolicyChanged",
@@ -1661,7 +1676,7 @@ export function createSpacesWorker<
             "refused",
           );
         }
-        await saveCredential(db, {
+        const credential = {
           spaceUri: parsed.uri,
           generation: watch.generation,
           // Renewal asks for this person first; nobody for a public read.
@@ -1669,38 +1684,58 @@ export function createSpacesWorker<
           credential: await transport.serialize(),
           encryptionKey,
           anonymous: fence,
-          ...(userDid && !notify && existingWatch?.status === "active" &&
-              !existingWatch.publicRead && !existingWatch.lastError && !decision.publicRead
-            ? { replaceBefore: Date.now() + (options.credentialRenewalWindowMs ?? 60_000) } : {}),
-        });
-        await personal(watch.generation);
-        const alreadyCaughtUp = (
-          !anonymous && existingWatch &&
-          (existingWatch.status === "active" || existingWatch.status === "idle") &&
-          !existingWatch.rebuilding && existingWatch.lastReconciledAt !== null &&
-          existingWatch.spaceRev !== null &&
-          transport.spaceRev !== undefined &&
-          existingWatch.spaceRev === transport.spaceRev &&
-          (await listRepoFailures(db, watch)).length === 0 &&
-          await certifiedAuthority(db, watch, options.spaceTypes[parsed.type]?.checkLeases ? cid : undefined)
-        );
-        await updateWatch(db, parsed.uri, {
-          status: "active",
-          error: null,
-          consecutiveFailures: 0,
-          publicRead: decision.publicRead,
-          anonymous: fence,
-          ...(alreadyCaughtUp ? {} : { nextReconcileAt: Date.now() }),
-          ...(notify
-            ? {
-                registrationExpiresAt: new Date(
-                  transport.expiresAt,
-                ).toISOString(),
-                registrationPdsUrl: authorityPds,
-              }
-            : {}),
-          expectedGeneration: watch.generation,
-        });
+        };
+        const registration = notify
+          ? {
+              registrationExpiresAt: new Date(transport.expiresAt).toISOString(),
+              registrationPdsUrl: authorityPds,
+            }
+          : {};
+        let alreadyCaughtUp: Awaited<ReturnType<typeof certifiedAuthority>> | false = false;
+        if (fence) {
+          // Without a person nothing is read or asked between saving the
+          // credential and making the watch active, so they commit together,
+          // each under the same fence.
+          await saveCredential(db, {
+            ...credential,
+            then: await updateWatchStatements(db, parsed.uri, {
+              status: "active",
+              error: null,
+              consecutiveFailures: 0,
+              publicRead: decision.publicRead,
+              anonymous: fence,
+              nextReconcileAt: Date.now(),
+              ...registration,
+              expectedGeneration: watch.generation,
+            }),
+          });
+        } else {
+          await saveCredential(db, {
+            ...credential,
+            ...(userDid && !notify && existingWatch?.status === "active" &&
+                !existingWatch.publicRead && !existingWatch.lastError && !decision.publicRead
+              ? { replaceBefore: Date.now() + (options.credentialRenewalWindowMs ?? 60_000) } : {}),
+          });
+          await personal(watch.generation);
+          alreadyCaughtUp = Boolean(
+            existingWatch &&
+            (existingWatch.status === "active" || existingWatch.status === "idle") &&
+            !existingWatch.rebuilding && existingWatch.lastReconciledAt !== null &&
+            existingWatch.spaceRev !== null &&
+            transport.spaceRev !== undefined &&
+            existingWatch.spaceRev === transport.spaceRev &&
+            (await listRepoFailures(db, watch)).length === 0
+          ) && await certifiedAuthority(db, watch, options.spaceTypes[parsed.type]?.checkLeases ? cid : undefined);
+          await updateWatch(db, parsed.uri, {
+            status: "active",
+            error: null,
+            consecutiveFailures: 0,
+            publicRead: decision.publicRead,
+            ...(alreadyCaughtUp ? {} : { nextReconcileAt: Date.now() }),
+            ...registration,
+            expectedGeneration: watch.generation,
+          });
+        }
         // The authority just issued a credential at the revision already
         // processed here with no writer failing: nothing was written since,
         // its own repo included.
