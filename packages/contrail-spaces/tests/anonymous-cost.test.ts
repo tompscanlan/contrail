@@ -9,19 +9,9 @@ import { createRequire } from "node:module";
 import { bindRecordValidationLexicons, resolveConfig } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import type { Database } from "@atmo-dev/contrail";
-import { jsonToLex } from "@atproto/lex-json";
-import {
-  COMMIT_MAC_PROFILE,
-  createCommitMacHeaders,
-  decapsulate,
-  parseMacRequest,
-  RepoCommit,
-  serializeRecord,
-  writeRepoStar,
-} from "@atproto/space";
 import { createSpacesWorker } from "../src/worker";
 import { describeCost, metered, type Cost } from "./fixtures/metered-db";
-import { isPolicyRead, kem, kemMethod, publishedPolicy } from "./fixtures/published-policy";
+import { publicHost } from "./fixtures/public-host";
 
 const group = "did:plc:gggggggggggggggggggggggg";
 const type = "org.example.meta";
@@ -45,86 +35,6 @@ const lexicons = [
   },
 ];
 const publicPolicy = { $type: "org.atgrp.policy", publicRead: true, grants: [{ role: "member", read: true }] };
-const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-
-/** The group's host: DID document, credential, published policy and the
- * group's own repo (a small public meta Space: a few records). */
-async function host(records: Record<string, Record<string, unknown>>) {
-  const serialized = [
-    await serializeRecord("com.atproto.space.policy", "self", {
-      $type: "com.atproto.space.policy",
-      policy: publicPolicy,
-    } as never),
-    ...(await Promise.all(
-      Object.entries(records).sort(([a], [b]) => (a < b ? -1 : 1)).map(([rkey, value]) =>
-        serializeRecord(collection as never, rkey as never, jsonToLex(value as never) as never),
-      ),
-    )),
-  ];
-  const commit = RepoCommit.fromRecords(serialized).toCommit({
-    space: space as never,
-    repo: group as never,
-    rev: "3kaaaaaaaaaaa" as never,
-  });
-  const requests: string[] = [];
-  return {
-    requests,
-    async fetch(input: RequestInfo | URL, init?: RequestInit) {
-      const request = new Request(input, init);
-      const url = new URL(request.url);
-      requests.push(url.pathname.split(".").pop() || url.hostname);
-      if (url.hostname === "plc.directory") {
-        const did = decodeURIComponent(url.pathname.slice(1));
-        return Response.json({
-          id: did,
-          verificationMethod: [kemMethod(did)],
-          service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: GROUP_HOST }],
-        });
-      }
-      if (url.pathname.endsWith("authorizeSpaceSync")) {
-        const body = (await request.json()) as { credentialKey: string; delegationToken?: string };
-        if (body.delegationToken) throw new Error("an anonymous open sent a delegation");
-        const now = Math.floor(Date.now() / 1000);
-        return Response.json({
-          spaceRev: commit.rev,
-          credential: `${part({ typ: "atproto-space-credential+jwt", kid: "#atproto" })}.${part({
-            iss: group,
-            sub: space,
-            iat: now,
-            exp: now + 600,
-            jti: crypto.randomUUID(),
-            cnf: { kid: body.credentialKey },
-          })}.signature`,
-        });
-      }
-      if (isPolicyRead(url)) return publishedPolicy(request, space, publicPolicy);
-      if (url.pathname.endsWith("listWriters"))
-        return Response.json({
-          repos: [
-            {
-              $type: "com.atproto.space.defs#repoWrite",
-              repo: commit.repo,
-              repoRev: commit.rev,
-              data: { $bytes: Buffer.from(commit.data).toString("base64") },
-              spaceRev: commit.rev,
-            },
-          ],
-        });
-      if (url.pathname.endsWith("getRepo")) {
-        const mac = parseMacRequest(request.headers.get("accept-signature") ?? undefined, COMMIT_MAC_PROFILE)!;
-        const chunks: Uint8Array[] = [];
-        for await (const chunk of writeRepoStar(commit, serialized)) chunks.push(chunk);
-        return new Response(Buffer.concat(chunks), {
-          headers: {
-            "content-type": "application/vnd.dasl.star",
-            ...createCommitMacHeaders(commit, { ...mac, sharedSecret: decapsulate(kem, mac.keyShare) }).headers,
-          },
-        });
-      }
-      return new Response("unexpected", { status: 500 });
-    },
-  };
-}
 
 let miniflare: { getD1Database(name: string): Promise<unknown>; dispose(): Promise<void> } | undefined;
 let d1Count = 0;
@@ -175,10 +85,17 @@ async function world(raw: Database) {
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
-  const authority = await host({
-    self: { $type: collection, name: "Riders" },
-    one: { $type: collection, name: "One" },
-    two: { $type: collection, name: "Two" },
+  const authority = await publicHost({
+    group,
+    space,
+    origin: GROUP_HOST,
+    collection,
+    policy: publicPolicy,
+    records: {
+      self: { $type: collection, name: "Riders" },
+      one: { $type: collection, name: "One" },
+      two: { $type: collection, name: "Two" },
+    },
   });
   const meter = metered(raw);
   const isolate = () => {
