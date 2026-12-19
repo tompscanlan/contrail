@@ -1183,7 +1183,7 @@ export class SpacesSyncEngine {
             watch.spaceUri,
             repoDid,
             undefined,
-            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct) },
+            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct), known: watch },
           );
           if (outcome === "deleted" || outcome === "skipped") {
             pass.halted = pass.stopped = true;
@@ -1663,9 +1663,13 @@ export class SpacesSyncEngine {
       waitForLease?: boolean;
       requirePolicy?: boolean;
       expectedGeneration?: number;
+      /** A watch the caller read moments ago. Only its identity is used
+       * here (URI, generation, authority); its status and generation are read
+       * again once the writer's lease is held, before anything is fetched. */
+      known?: SpaceWatch;
     } = {},
   ): Promise<SyncRepoResult> {
-    const watch = await getSpaceWatch(this.db, spaceUri);
+    const watch = options.known ?? (await getSpaceWatch(this.db, spaceUri));
     if (!watch || !canSync(watch, options.expectedGeneration))
       return { outcome: "skipped", catchUp: false };
     // Once the writer is current or on the retry list the notification is
@@ -1768,7 +1772,8 @@ export class SpacesSyncEngine {
           options.deadline,
           options.requirePolicy,
         );
-        const updated = await getRepoState(this.db, watch, repoDid);
+        // Only a notified revision is compared with what was stored.
+        const updated = advertised?.rev ? await getRepoState(this.db, watch, repoDid) : null;
         if (
           advertised?.hash &&
           updated &&
