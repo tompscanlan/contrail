@@ -34,6 +34,7 @@ import {
   ensureSpaceWatch,
   getRepoState,
   getSpaceWatch,
+  getSpaceWatchWithEdition,
   listRepoStates,
   loadMemberList,
   saveMemberList,
@@ -1021,6 +1022,17 @@ export function createSpacesWorker<
     (await storedAllowed(db, watch, true))
       ? directEdition(db, watch.spaceUri, watch.generation)
       : null;
+  /** The same answer for a read without a person, from an edition read in the
+   * same query as the watch (the type's veto still runs, and still decides). */
+  const approvedWith = async (
+    db: Database,
+    watch: SpaceWatch,
+    edition: Awaited<ReturnType<typeof directEdition>>,
+  ) =>
+    options.spaceTypes[watch.spaceType] && watch.publicRead && watch.policy &&
+    (await storedAllowed(db, watch, true))
+      ? edition
+      : null;
 
   /** The authority's own Spaces for one `localAccess` decision: what the
    * runtime answers the authority itself (a served watch, `allowStored`,
@@ -1206,7 +1218,10 @@ export function createSpacesWorker<
       if (userDid !== undefined && !validDid(userDid))
         throw invalidRequest("invalid user DID");
       const parsed = spaceRef(space);
-      const watch = await getSpaceWatch(db, parsed.uri);
+      const { watch, edition: stored } =
+        userDid === undefined
+          ? await getSpaceWatchWithEdition(db, parsed.uri)
+          : { watch: await getSpaceWatch(db, parsed.uri), edition: null };
       // An idle Space was not refused: nobody renewed its credential. Its
       // verified data stays readable to people with a live grant.
       if (!watch || (watch.status !== "active" && watch.status !== "idle")) {
@@ -1225,7 +1240,7 @@ export function createSpacesWorker<
           "reauthorize",
         );
       }
-      const edition = userDid ? undefined : await approvedDirect(db, watch);
+      const edition = userDid ? undefined : await approvedWith(db, watch, stored);
       const decision = userDid
         ? await accessDecision(env, db, watch, { userDid, spaceUri: parsed.uri })
         : undefined;
@@ -1889,7 +1904,9 @@ export function createSpacesWorker<
         const parsed = spaceRef(input.space);
         if (input.userDid !== undefined && !validDid(input.userDid))
           throw invalidRequest("invalid user DID");
-        const watch = await getSpaceWatch(db, parsed.uri);
+        const { watch, edition: stored } = input.userDid
+          ? { watch: await getSpaceWatch(db, parsed.uri), edition: null }
+          : await getSpaceWatchWithEdition(db, parsed.uri);
         if (
           !watch ||
           (watch.status !== "active" && watch.status !== "idle") ||
@@ -1897,7 +1914,7 @@ export function createSpacesWorker<
         )
           return { read: false };
         if (!input.userDid) {
-          const approved = await approvedDirect(db, watch);
+          const approved = await approvedWith(db, watch, stored);
           return approved
             ? { read: true, expiresAt: new Date(approved.expiresAt).toISOString() }
             : { read: false };

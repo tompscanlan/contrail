@@ -13,7 +13,7 @@ import {
   type EncryptedValue,
 } from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
-import { anonymousGuard, denialStatements, writerClock, type AnonymousFence } from "./anonymous";
+import { anonymousGuard, denialStatements, directEditionStatement, liveEdition, writerClock, type AnonymousFence } from "./anonymous";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
 import { isSpacePolicyKind, type SpacePolicyKind } from "./policy";
 
@@ -363,18 +363,34 @@ function rowToWatch(row: Record<string, unknown>): SpaceWatch {
   };
 }
 
-export async function getSpaceWatch(
-  db: Database,
-  spaceUri: string,
-): Promise<SpaceWatch | null> {
-  const row = await db
+export const spaceWatchStatement = (db: Database, spaceUri: string) =>
+  db
     .prepare(
       `SELECT ${WATCH_COLUMNS}
      FROM spaces_watches WHERE space_uri = ?`,
     )
-    .bind(spaceUri)
-    .first<Record<string, unknown>>();
+    .bind(spaceUri);
+
+export async function getSpaceWatch(
+  db: Database,
+  spaceUri: string,
+): Promise<SpaceWatch | null> {
+  const row = await spaceWatchStatement(db, spaceUri).first<Record<string, unknown>>();
   return row ? rowToWatch(row) : null;
+}
+
+/** A Space's watch and, read with it, the public edition its current
+ * generation was approved for (null when there is none, or it ran out). Reads
+ * of one moment, in one query where the database allows. */
+export async function getSpaceWatchWithEdition(db: Database, spaceUri: string) {
+  const [watches, editions] = await readMany(db, [
+    spaceWatchStatement(db, spaceUri),
+    directEditionStatement(db, spaceUri),
+  ]);
+  return {
+    watch: watches[0] ? rowToWatch(watches[0]) : null,
+    edition: liveEdition(editions[0]),
+  };
 }
 
 export async function ensureSpaceWatch(
@@ -1412,7 +1428,15 @@ export async function readMany(
 ): Promise<Record<string, unknown>[][]> {
   let results: { results?: unknown }[] | undefined;
   if (db.dialect === undefined) results = await db.batch([...statements]);
-  else if (typeof db.readBatch === "function") results = await db.readBatch([...statements]);
+  else if (typeof db.readBatch === "function") {
+    try {
+      results = await db.readBatch([...statements]);
+    } catch (error) {
+      // A wrapper around the adapter that hands back statements of its own
+      // cannot use it. Nothing ran: read one after another instead.
+      if (!(error instanceof Error && /prepared by this database/.test(error.message))) throw error;
+    }
+  }
   if (
     results &&
     results.length === statements.length &&

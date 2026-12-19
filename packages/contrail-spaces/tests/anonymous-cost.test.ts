@@ -256,10 +256,10 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
       renewalRequests: renewalRequests.length,
     }).toEqual({
       init: { queries: 4, statements: 26 },
-      cold: { queries: 27, statements: 48 },
-      warm: { queries: 5, statements: 5 },
-      renewal: { queries: 17, statements: 31 },
-      isolate: { queries: 18, statements: 32 },
+      cold: { queries: 25, statements: 48 },
+      warm: { queries: 3, statements: 5 },
+      renewal: { queries: 15, statements: 31 },
+      isolate: { queries: 16, statements: 32 },
       renewalRequests: 6,
     });
   }, 120_000);

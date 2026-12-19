@@ -228,12 +228,14 @@ export function approveDirectStatement(
     );
 }
 
-export async function directEdition(
+/** The approved edition of a Space's current generation, or of `generation`
+ * when it is known. A statement, so it can be read with the watch. */
+export function directEditionStatement(
   db: Database,
   space: string,
-  generation: number,
-) {
-  const row = await db
+  generation?: number,
+): Statement {
+  return db
     .prepare(
       `SELECT g.edition, g.expires_at FROM spaces_anonymous a JOIN spaces_watches w
     ON w.space_uri = a.space_uri AND w.generation = a.generation
@@ -243,13 +245,26 @@ export async function directEdition(
       AND c.token = g.writer_token
     JOIN spaces_repo_state r ON r.space_uri = a.space_uri AND r.space_generation = a.generation
       AND r.repo_did = w.authority_did
-    WHERE a.space_uri = ? AND a.generation = ? AND g.edition IS NOT NULL
+    WHERE a.space_uri = ? ${generation === undefined ? "" : "AND a.generation = ?"} AND g.edition IS NOT NULL
       AND w.public_read = 1 AND w.status IN ('active', 'idle')
       AND a.repo_rev = r.rev AND a.repo_hash = r.commit_hash`,
     )
-    .bind(space, generation)
-    .first<{ edition: string; expires_at: number }>();
+    .bind(...(generation === undefined ? [space] : [space, generation]));
+}
+
+/** The edition a row of `directEditionStatement` stands for, while it lasts. */
+export function liveEdition(row: Record<string, unknown> | null | undefined) {
   return row && Number(row.expires_at) > Date.now()
-    ? { id: row.edition, expiresAt: Number(row.expires_at) }
+    ? { id: String(row.edition), expiresAt: Number(row.expires_at) }
     : null;
+}
+
+export async function directEdition(
+  db: Database,
+  space: string,
+  generation: number,
+) {
+  return liveEdition(
+    await directEditionStatement(db, space, generation).first<Record<string, unknown>>(),
+  );
 }
