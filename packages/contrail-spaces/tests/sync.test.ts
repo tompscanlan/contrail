@@ -2020,8 +2020,14 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
       expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false });
       await db.batch([db.prepare("DELETE FROM isolated_records_note"), db.prepare("DELETE FROM isolated_record_versions"), db.prepare("DELETE FROM spaces_repo_state")]);
     }
-    // Version lookup, row lookup, one transaction of five statements.
-    expect(costs[0]).toEqual({ reads: 2, runs: 0, transactions: 1, statements: 5 });
+    // Version lookup, row lookup, one transaction of five statements. Where a
+    // database reads several statements as one query (D1), the two lookups
+    // are one read transaction instead of two reads.
+    expect(costs[0]).toEqual(
+      store === "SQLite"
+        ? { reads: 2, runs: 0, transactions: 1, statements: 5 }
+        : { reads: 1, runs: 0, transactions: 2, statements: 6 },
+    );
     expect(costs[1]).toEqual(costs[0]);
   }, 20_000); // Includes building and recovering the 300-record fixture on workerd.
 

@@ -21,6 +21,7 @@ import {
   resolveCollectionKey,
   shortNameForNsid,
 } from "@atmo-dev/contrail";
+import { readMany } from "./read-many";
 
 /** A protocol-neutral projection boundary. Core deliberately does not interpret
  * isolated keys; an extension maps its authority/generation identity to one. */
@@ -315,21 +316,27 @@ async function existingRecords(
     uris.push(event.uri);
     byCollection.set(short, uris);
   }
+  // Every collection's lookup, as one query where the database can read
+  // them together.
+  const lookups: Statement[] = [];
   for (const [short, uris] of byCollection) {
     const table = isolatedRecordsTableName(short);
     for (let offset = 0; offset < uris.length; offset += 40) {
       const chunk = uris.slice(offset, offset + 40);
       const placeholders = chunk.map(() => "?").join(",");
-      const rows = await db
-        .prepare(
-          `SELECT uri, cid FROM ${table}
+      lookups.push(
+        db
+          .prepare(
+            `SELECT uri, cid FROM ${table}
            WHERE scope_key = ? AND uri IN (${placeholders})`,
-        )
-        .bind(scope.key, ...chunk)
-        .all<{ uri: string; cid: string | null }>();
-      for (const row of rows.results ?? []) result.set(row.uri, row);
+          )
+          .bind(scope.key, ...chunk),
+      );
     }
   }
+  if (!lookups.length) return result;
+  for (const rows of await readMany(db, lookups))
+    for (const row of rows as unknown as { uri: string; cid: string | null }[]) result.set(row.uri, row);
   return result;
 }
 
