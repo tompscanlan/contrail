@@ -64,6 +64,7 @@ import {
   type SpaceWatch,
 } from "./storage";
 import {
+  HostChecks,
   resolveSpacesSyncBudget,
   spaceTypePolicies,
   SpacesSyncEngine,
@@ -1499,6 +1500,9 @@ export function createSpacesWorker<
         const encryptionKey = stringBinding(env, encryptionBinding);
         const targetGeneration = existingWatch ? existingWatch.generation : 1;
         const fence = anonymous ? await beginDirect(db, parsed.uri, targetGeneration) : undefined;
+        // The application's host veto is asked once per host for this call and
+        // the pass it starts.
+        const checks = new HostChecks();
         let notify: NotifyRegistration | undefined;
         if (!anonymous && registrationModeFor(env) === "enabled") {
           const token = await spaceNotifyToken({
@@ -1516,7 +1520,7 @@ export function createSpacesWorker<
           transport = await engine.identities.withPds(
             parsed.authorityDid,
             async (pds) => {
-              await engine.checkHost(parsed.uri, pds);
+              await engine.checkHost(parsed.uri, pds, checks);
               authorityPds = pds;
               return authorizeSpaceSync({
                 authorityPds: pds,
@@ -1599,7 +1603,7 @@ export function createSpacesWorker<
         };
         let decision, cid;
         try {
-          ({decision, cid} = await engine.validatePolicy(provisionalWatch, transport));
+          ({decision, cid} = await engine.validatePolicy(provisionalWatch, transport, checks));
         } catch (error) {
           if (
             error instanceof SpaceProtocolError &&
@@ -1795,10 +1799,10 @@ export function createSpacesWorker<
         if (!alreadyCaughtUp) {
           // An approval is tied to this exact verified anonymous transport;
           // do not send credentials or grant authority through a queue.
-          const direct = fence ? { fence, cid, transport, expiresAt: leaseExpiry } : undefined;
+          const direct = fence ? { fence, cid, transport, expiresAt: leaseExpiry, checks } : undefined;
           if (input.wait) {
             try {
-              await engine.reconcileSpace(parsed.uri, { direct, issuedRev: transport.spaceRev });
+              await engine.reconcileSpace(parsed.uri, { direct, issuedRev: transport.spaceRev, checks });
             } catch (error) {
               throw runtimeFailure(error);
             }

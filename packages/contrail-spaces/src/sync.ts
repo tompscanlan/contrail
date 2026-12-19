@@ -349,11 +349,25 @@ function watchBackoff(failures: number): number {
   );
 }
 
+/** What the application's `allowHost` answered during one operation (an
+ * authorization and the pass it starts), so that the veto is asked once per
+ * authority and host for that operation, not at every step of it. It lives no
+ * longer than the operation: the next one asks again. */
+export class HostChecks {
+  private answers = new Map<string, Promise<void>>();
+  once(key: string, check: () => Promise<void>): Promise<void> {
+    let answer = this.answers.get(key);
+    if (!answer) this.answers.set(key, (answer = check()));
+    return answer;
+  }
+}
+
 interface DirectPass {
   fence: DirectAttempt;
   transport: SpaceCredentialTransport;
   cid: string;
   expiresAt: number;
+  checks?: HostChecks;
 }
 
 function canSync(watch: SpaceWatch, expectedGeneration?: number) {
@@ -853,20 +867,26 @@ export class SpacesSyncEngine {
    * otherwise). Throws a refusal (`PolicyNotPublished`, `PolicyMismatch`,
    * `PolicyVerificationFailed`, `PolicyChanged`) or, for an outage, the
    * error as it came. */
-  async checkHost(space: string, host: string) {
+  async checkHost(space: string, host: string, checks?: HostChecks) {
     const { type, authorityDid } = parseSpaceUri(space);
     const allow = this.config.spaceTypes[type]?.allowHost;
-    if (allow && !(await allow(authorityDid, new URL(host).origin, this.db)))
-      throw new SpaceProtocolError(403, "HostNotAllowed", "Space host not allowed");
+    if (!allow) return;
+    const origin = new URL(host).origin;
+    const ask = async () => {
+      if (!(await allow(authorityDid, origin, this.db)))
+        throw new SpaceProtocolError(403, "HostNotAllowed", "Space host not allowed");
+    };
+    await (checks ? checks.once(`${type}\0${authorityDid}\0${origin}`, ask) : ask());
   }
 
   async validateWatch(
     watch: SpaceWatch,
     suppliedTransport?: SpaceCredentialTransport,
+    checks?: HostChecks,
   ): Promise<SpaceDecision> {
     const transport =
       suppliedTransport ?? (await this.transport(watch)).transport;
-    return (await this.validatePolicy(watch, transport)).decision;
+    return (await this.validatePolicy(watch, transport, checks)).decision;
   }
 
   async validatePolicy(
@@ -875,6 +895,7 @@ export class SpacesSyncEngine {
       "spaceUri" | "authorityDid" | "spaceType" | "policy"
     >,
     transport: SpaceCredentialTransport,
+    checks?: HostChecks,
   ): Promise<{decision: SpaceDecision; cid: string}> {
     const parsed = parseSpaceUri(watch.spaceUri);
     const type = this.config.spaceTypes[parsed.type];
@@ -890,7 +911,7 @@ export class SpacesSyncEngine {
       );
       // A host the authority left answers "no policy" too: look again first.
       return this.identities.withPds(parsed.authorityDid, async (pds) => {
-        await this.checkHost(watch.spaceUri, pds);
+        await this.checkHost(watch.spaceUri, pds, checks);
         authorityPds = pds;
         return getPublishedPolicyRecord(transport, pds, watch.spaceUri, {
           kemDidKey,
@@ -1037,7 +1058,7 @@ export class SpacesSyncEngine {
   ): Promise<Statement | null> {
     let verified;
     try {
-      verified = await this.validatePolicy(watch, direct.transport);
+      verified = await this.validatePolicy(watch, direct.transport, direct.checks);
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.deleted) throw error;
       if (error instanceof SpaceProtocolError && error.outcome === "refused")
@@ -1062,6 +1083,8 @@ export class SpacesSyncEngine {
       onDemand?: boolean;
       full?: boolean;
       direct?: DirectPass;
+      /** The host checks already made by the operation that started this pass. */
+      checks?: HostChecks;
       /** Set on the one retry after the authority's host changed. */
       movedRetry?: boolean;
     } = {},
@@ -1098,7 +1121,7 @@ export class SpacesSyncEngine {
     let authorityPds: string | undefined;
     try {
       authorityPds = await this.identities.resolvePds(watch.authorityDid);
-      await this.checkHost(watch.spaceUri, authorityPds);
+      await this.checkHost(watch.spaceUri, authorityPds, options.checks);
       credential = await this.transport(watch, {
         authorityPds,
         checkNotificationRegistration: true,
@@ -1121,9 +1144,9 @@ export class SpacesSyncEngine {
           }
         }
       }
-      const verified = boundPolicy ? await this.validatePolicy(watch, transport) : undefined;
+      const verified = boundPolicy ? await this.validatePolicy(watch, transport, options.checks) : undefined;
       verifiedPolicy = verified?.cid;
-      const decision = verified?.decision ?? await this.validateWatch(watch, transport);
+      const decision = verified?.decision ?? await this.validateWatch(watch, transport, options.checks);
       // The authority accepted the credential and its policy verified: an
       // idle or paused Space syncs again.
       if (watch.status !== "active" || watch.publicRead !== decision.publicRead)
@@ -1175,7 +1198,7 @@ export class SpacesSyncEngine {
             watch.spaceUri,
             repoDid,
             undefined,
-            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct), known: watch, noFailure: !failure },
+            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct), known: watch, noFailure: !failure, checks: options.checks },
           );
           if (outcome === "deleted" || outcome === "skipped") {
             pass.halted = pass.stopped = true;
@@ -1670,6 +1693,7 @@ export class SpacesSyncEngine {
        * writer was not on it: there is nothing to clear on success. A failure
        * recorded since stays until the writer's next successful sync. */
       noFailure?: boolean;
+      checks?: HostChecks;
     } = {},
   ): Promise<SyncRepoResult> {
     const watch = options.known ?? (await getSpaceWatch(this.db, spaceUri));
@@ -1774,6 +1798,7 @@ export class SpacesSyncEngine {
           fence,
           options.deadline,
           options.requirePolicy,
+          options.checks,
         );
         // Only a notified revision is compared with what was stored.
         const updated = advertised?.rev ? await getRepoState(this.db, watch, repoDid) : null;
@@ -1890,13 +1915,14 @@ export class SpacesSyncEngine {
     fence: () => Statement[],
     deadline?: number,
     requirePolicy = false,
+    checks?: HostChecks,
   ): Promise<void> {
     const state = await getRepoState(this.db, watch, repoDid);
     // Upgrade old checkpoints with no whole-repo policy evidence via STAR. An
     // unfinished rewrite is no base for an incremental read: recover in full.
     if (!state || state.incomplete || (requirePolicy && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
       try {
-        await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+        await this.recoverRepo(watch, repoDid, transport, assertLease, fence, checks);
       } catch (error) {
         // A repo that has never been written (or was GC'd after being cleared)
         // answers RepoNotFound; treat it as an empty repo.
@@ -1939,7 +1965,7 @@ export class SpacesSyncEngine {
         `[spaces] incremental sync fell back to recovery: ${describeFailure(error)}`,
       );
       try {
-        await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+        await this.recoverRepo(watch, repoDid, transport, assertLease, fence, checks);
       } catch (recoveryError) {
         if (
           recoveryError instanceof SpaceProtocolError &&
@@ -2220,6 +2246,7 @@ export class SpacesSyncEngine {
     transport: SpaceCredentialTransport,
     assertLease: () => Promise<void>,
     fence: () => Statement[] = () => [],
+    checks?: HostChecks,
   ): Promise<void> {
     let writerPds = await this.identities.resolvePds(repoDid);
     const recover = async (forceRefresh: boolean) => {
@@ -2228,7 +2255,7 @@ export class SpacesSyncEngine {
         forceRefresh,
       );
       if (forceRefresh) writerPds = await this.identities.resolvePds(repoDid);
-      if (repoDid === watch.authorityDid) await this.checkHost(watch.spaceUri, writerPds);
+      if (repoDid === watch.authorityDid) await this.checkHost(watch.spaceUri, writerPds, checks);
       const response = await getRepoStar(transport, writerPds, {
         space: watch.spaceUri,
         repo: repoDid,

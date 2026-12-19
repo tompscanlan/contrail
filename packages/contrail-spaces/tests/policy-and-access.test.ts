@@ -1009,6 +1009,28 @@ describe("direct grants and verified checkpoints", () => {
     ).rejects.toMatchObject({ code: "Forbidden" });
   });
 
+  it("asks the application's host veto once per authorization, and again for the next", async () => {
+    const allowHost = vi.fn(async () => true);
+    const authority: Authority = {
+      anonymous: true,
+      policy: { ...GROUP_POLICY, publicRead: true },
+      records: { one: { $type: collection, name: "Garden" } },
+    };
+    const { runtime } = await fixture(
+      { [type]: { ...eventsAndGroups(), allowHost } },
+      { [groupSpace]: authority },
+    );
+    await runtime.authorizeSpace({ space: groupSpace, wait: true });
+    expect(allowHost).toHaveBeenCalledTimes(1);
+    expect(allowHost).toHaveBeenCalledWith(group, GROUP_HOST, expect.anything());
+    await runtime.authorizeSpace({ space: groupSpace, wait: true });
+    expect(allowHost).toHaveBeenCalledTimes(2);
+    // A refusal is the answer for the whole operation too.
+    allowHost.mockImplementation(async () => false);
+    await expect(runtime.authorizeSpace({ space: groupSpace, wait: true })).rejects.toBeTruthy();
+    expect(allowHost).toHaveBeenCalledTimes(3);
+  });
+
   describe("renewing an anonymous grant", () => {
     const listed = (requests: { url: URL }[]) =>
       requests.filter(({ url }) => /listWriters|getRepo/.test(url.pathname)).length;
