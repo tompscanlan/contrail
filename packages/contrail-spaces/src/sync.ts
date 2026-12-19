@@ -26,7 +26,7 @@ import {
   type SpaceOrders,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
-import { approveDirect, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, type DirectAttempt } from "./anonymous";
+import { approveDirectStatement, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, type DirectAttempt } from "./anonymous";
 import {
   authorizeSpaceSync,
   describeFailure,
@@ -59,6 +59,7 @@ import {
   invalidateRevokedCredential,
   listDueWatches,
   markAuthoritySynced,
+  markAuthoritySyncedStatement,
   certifiedAuthority,
   renewableAuthority,
   listRepoStatesAndFailures,
@@ -1033,7 +1034,7 @@ export class SpacesSyncEngine {
     direct: DirectPass,
     token: string,
     checkpointCid: string | null,
-  ) {
+  ): Promise<Statement | null> {
     let verified;
     try {
       verified = await this.validatePolicy(watch, direct.transport);
@@ -1042,14 +1043,14 @@ export class SpacesSyncEngine {
       if (error instanceof SpaceProtocolError && error.outcome === "refused")
         await denyPublic(this.db, watch.spaceUri, watch.generation);
       else this.logger.warn(`[spaces] anonymous policy recheck failed: ${describeFailure(error)}`);
-      return;
+      return null;
     }
     if (!verified.decision.publicRead || verified.cid !== direct.cid ||
         checkpointCid !== direct.cid) {
       await denyPublic(this.db, watch.spaceUri, watch.generation);
-      return;
+      return null;
     }
-    await approveDirect(this.db, watch.spaceUri, direct.fence, token, direct.cid, direct.expiresAt);
+    return approveDirectStatement(this.db, watch.spaceUri, direct.fence, token, direct.cid, direct.expiresAt);
   }
 
   async reconcileSpace(
@@ -1400,17 +1401,22 @@ export class SpacesSyncEngine {
         authority && target && target.rev === authority.rev && bytesEqual(target.hash, authority.commitHash) &&
         (!verifiedPolicy || (direct ? tail.checkpointPolicy
           : (await checkpointPolicy(this.db, authority))?.policy_cid) === verifiedPolicy);
-      if (complete && authority && processed)
-        await markAuthoritySynced(this.db, watch, startedAt, processed, authority);
+      // The policy is checked again with the anonymous credential (it asks
+      // the host) before anything is written; what follows is committed
+      // together with the watch's own update below.
+      let approval: Statement | null = null;
       if (complete && authority && states && !remainingFailures.length) {
         if (states.length === targets.size && states.every(state => {
           const target = targets.get(state.repoDid);
           return target && target.rev === state.rev && bytesEqual(target.hash, state.commitHash);
         })) {
           if (direct && clock)
-            await this.approveDirectSet(watch, direct, clock, tail.checkpointPolicy);
+            approval = await this.approveDirectSet(watch, direct, clock, tail.checkpointPolicy);
         }
       }
+      const certificate = complete && authority && processed
+        ? markAuthoritySyncedStatement(this.db, watch, startedAt, processed, authority)
+        : null;
       const earliestRetryAt = remainingFailures.reduce(
         (min, item) => Math.min(min, item.retryAfter),
         Number.POSITIVE_INFINITY,
@@ -1449,7 +1455,7 @@ export class SpacesSyncEngine {
         fullReconciledAt: full && listed && !pass.unfinished ? now : undefined,
         expectedGeneration: watch.generation,
         expectedStatus: "active",
-      });
+      }, [...(certificate ? [certificate] : []), ...(approval ? [approval] : [])]);
     } catch (error) {
       if (
         authorityPds &&

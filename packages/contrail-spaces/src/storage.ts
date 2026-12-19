@@ -1530,7 +1530,19 @@ export async function markAuthoritySynced(
   cursor: string,
   authority: Pick<SpaceRepoState, "rev" | "commitHash">,
 ): Promise<void> {
-  await db
+  await markAuthoritySyncedStatement(db, watch, at, cursor, authority).run();
+}
+
+/** The statement of `markAuthoritySynced`, for a caller that commits it with
+ * others. The same rules apply to where it may be used. */
+export function markAuthoritySyncedStatement(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+  at: number,
+  cursor: string,
+  authority: Pick<SpaceRepoState, "rev" | "commitHash">,
+): Statement {
+  return db
     .prepare(
       `INSERT INTO spaces_authority_sync (space_uri, space_generation, synced_at, certified_rev, repo_rev, repo_hash)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -1549,8 +1561,7 @@ export async function markAuthoritySynced(
                 OR (excluded.certified_rev = spaces_authority_sync.certified_rev
                     AND excluded.synced_at > spaces_authority_sync.synced_at)))`,
     )
-    .bind(watch.spaceUri, watch.generation, at, cursor, authority.rev, authority.commitHash)
-    .run();
+    .bind(watch.spaceUri, watch.generation, at, cursor, authority.rev, authority.commitHash);
 }
 
 /** Refresh only the viewer grant and certificate when the verified policy,

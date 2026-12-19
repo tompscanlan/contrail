@@ -187,10 +187,23 @@ export async function approveDirect(
   cid: string,
   expiresAt: number,
 ) {
+  await approveDirectStatement(db, space, fence, token, cid, expiresAt)?.run();
+}
+
+/** The statement of `approveDirect`, or null when the expiry has passed, for
+ * a caller that commits it with others. */
+export function approveDirectStatement(
+  db: Database,
+  space: string,
+  fence: DirectAttempt,
+  token: string,
+  cid: string,
+  expiresAt: number,
+): Statement | null {
   // The only operation that publishes an expiry. All evidence, including
   // the exact issuing attempt, is compared and recorded in one statement.
-  if (expiresAt <= Date.now()) return;
-  await db
+  if (expiresAt <= Date.now()) return null;
+  return db
     .prepare(
       `UPDATE spaces_direct_grants
     SET edition = attempt, expires_at = ?, writer_token = ?, epoch = ?, policy_cid = ?
@@ -212,8 +225,7 @@ export async function approveDirect(
       token,
       fence.epoch,
       cid,
-    )
-    .run();
+    );
 }
 
 export async function directEdition(
