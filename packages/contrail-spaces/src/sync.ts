@@ -1175,7 +1175,7 @@ export class SpacesSyncEngine {
             watch.spaceUri,
             repoDid,
             undefined,
-            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct), known: watch },
+            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct), known: watch, noFailure: !failure },
           );
           if (outcome === "deleted" || outcome === "skipped") {
             pass.halted = pass.stopped = true;
@@ -1666,6 +1666,10 @@ export class SpacesSyncEngine {
        * here (URI, generation, authority); its status and generation are read
        * again once the writer's lease is held, before anything is fetched. */
       known?: SpaceWatch;
+      /** The caller read this writer's failure list moments ago and the
+       * writer was not on it: there is nothing to clear on success. A failure
+       * recorded since stays until the writer's next successful sync. */
+      noFailure?: boolean;
     } = {},
   ): Promise<SyncRepoResult> {
     const watch = options.known ?? (await getSpaceWatch(this.db, spaceUri));
@@ -1803,7 +1807,7 @@ export class SpacesSyncEngine {
           error: "Repo host is behind its notified revision",
           retryInMs: 30_000,
         });
-      } else {
+      } else if (!options.noFailure) {
         await clearRepoFailure(this.db, watch, repoDid);
       }
       await this.config.onInvalidate?.(spaceUri);

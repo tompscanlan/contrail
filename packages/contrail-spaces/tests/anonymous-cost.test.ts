@@ -256,7 +256,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
       renewalRequests: renewalRequests.length,
     }).toEqual({
       init: { queries: 4, statements: 26 },
-      cold: { queries: 28, statements: 49 },
+      cold: { queries: 27, statements: 48 },
       warm: { queries: 5, statements: 5 },
       renewal: { queries: 17, statements: 31 },
       isolate: { queries: 18, statements: 32 },
