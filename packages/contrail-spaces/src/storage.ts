@@ -1633,6 +1633,10 @@ export async function deleteRepoState(
   await deleteRepoStateStatement(db, watch, repoDid).run();
 }
 
+// A lease statement answers with the row it wrote (`RETURNING`), so taking or
+// renewing a lease is one query, not a write and a read. When the statement
+// did not take the row (another owner holds it, or it ran out), nothing comes
+// back, which is the same answer the read after it used to give.
 export async function acquireSyncLease(
   db: Database,
   input: {
@@ -1645,14 +1649,15 @@ export async function acquireSyncLease(
 ): Promise<boolean> {
   const now = Date.now();
   const expires = now + (input.ttlMs ?? 60_000);
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO spaces_sync_leases
        (space_uri, space_generation, repo_did, owner, expires_at)
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(space_uri, space_generation, repo_did) DO UPDATE SET
        owner = excluded.owner, expires_at = excluded.expires_at
-     WHERE spaces_sync_leases.expires_at <= ? OR spaces_sync_leases.owner = ?`,
+     WHERE spaces_sync_leases.expires_at <= ? OR spaces_sync_leases.owner = ?
+     RETURNING owner, expires_at`,
     )
     .bind(
       input.spaceUri,
@@ -1663,13 +1668,6 @@ export async function acquireSyncLease(
       now,
       input.owner,
     )
-    .run();
-  const row = await db
-    .prepare(
-      `SELECT owner, expires_at FROM spaces_sync_leases
-     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
-    )
-    .bind(input.spaceUri, input.generation, input.repoDid)
     .first<{
       owner: string;
       expires_at: number;
@@ -1689,11 +1687,12 @@ export async function renewSyncLease(
 ): Promise<boolean> {
   const now = Date.now();
   const expires = now + (input.ttlMs ?? 60_000);
-  await db
+  const row = await db
     .prepare(
       `UPDATE spaces_sync_leases SET expires_at = ?
      WHERE space_uri = ? AND space_generation = ? AND repo_did = ?
-       AND owner = ? AND expires_at > ?`,
+       AND owner = ? AND expires_at > ?
+     RETURNING owner, expires_at`,
     )
     .bind(
       expires,
@@ -1703,13 +1702,6 @@ export async function renewSyncLease(
       input.owner,
       now,
     )
-    .run();
-  const row = await db
-    .prepare(
-      `SELECT owner, expires_at FROM spaces_sync_leases
-     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
-    )
-    .bind(input.spaceUri, input.generation, input.repoDid)
     .first<{
       owner: string;
       expires_at: number;
