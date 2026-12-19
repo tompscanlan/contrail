@@ -258,9 +258,9 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
       init: { queries: 4, statements: 26 },
       cold: { queries: 25, statements: 48 },
       warm: { queries: 3, statements: 5 },
-      renewal: { queries: 15, statements: 31 },
-      isolate: { queries: 16, statements: 32 },
-      renewalRequests: 6,
+      renewal: { queries: 9, statements: 22 },
+      isolate: { queries: 10, statements: 23 },
+      renewalRequests: 3,
     });
   }, 120_000);
 });

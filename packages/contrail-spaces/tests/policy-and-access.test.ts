@@ -1009,6 +1009,78 @@ describe("direct grants and verified checkpoints", () => {
     ).rejects.toMatchObject({ code: "Forbidden" });
   });
 
+  describe("renewing an anonymous grant", () => {
+    const listed = (requests: { url: URL }[]) =>
+      requests.filter(({ url }) => /listWriters|getRepo/.test(url.pathname)).length;
+    const renewable = async () => {
+      const f = await setup();
+      f.authority.spaceRev = "3kaaaaaaaaaaa";
+      await f.runtime.authorizeSpace({ space: groupSpace, wait: true });
+      expect((await f.runtime.getAccess({ space: groupSpace })).read).toBe(true);
+      f.requests.length = 0;
+      return f;
+    };
+
+    it("does not read the listing or the repos again while the revision is the one processed", async () => {
+      const { runtime, requests, db } = await renewable();
+      const before = await db.prepare("SELECT edition, expires_at FROM spaces_direct_grants").first<{ edition: string }>();
+      await expect(runtime.authorizeSpace({ space: groupSpace, wait: true })).resolves.toMatchObject({
+        unchanged: true,
+      });
+      expect(listed(requests)).toBe(0);
+      // The policy was still read and verified, once, and the grant moved on.
+      expect(requests.filter(({ url }) => isPolicyRead(url))).toHaveLength(1);
+      const after = await db.prepare("SELECT edition, expires_at FROM spaces_direct_grants").first<{ edition: string }>();
+      expect(after?.edition).not.toBe(before?.edition);
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
+      expect((await runtime.getSpaceRecord({ space: groupSpace, collection, uri })).record).toBeTruthy();
+    });
+
+    it("reads the listing and the repos when the host reports a newer revision", async () => {
+      const { runtime, requests, authority } = await renewable();
+      authority.spaceRev = "3kbbbbbbbbbbb";
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      expect(listed(requests)).toBeGreaterThan(0);
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
+    });
+
+    it("reads them when the published policy is not the one the copy was checked against", async () => {
+      const { runtime, requests, authority } = await renewable();
+      authority.policy = { ...GROUP_POLICY, publicRead: true, grants: [{ role: "admin", read: true }] };
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      expect(listed(requests)).toBeGreaterThan(0);
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
+    });
+
+    it("reads them when a writer is failing, and refuses when the Space stops being public", async () => {
+      const { runtime, requests, authority, db } = await renewable();
+      await db
+        .prepare(
+          `INSERT INTO spaces_repo_failures (space_uri, space_generation, repo_did, failures, retry_after, last_error, updated_at)
+           VALUES (?, 1, ?, 1, 0, 'x', 0)`,
+        )
+        .bind(groupSpace, host)
+        .run();
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      expect(listed(requests)).toBeGreaterThan(0);
+      authority.policy = GROUP_POLICY;
+      await expect(runtime.authorizeSpace({ space: groupSpace, wait: true })).rejects.toMatchObject({ code: "Forbidden" });
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
+    });
+
+    it("is fenced by a refusal that lands while it decides", async () => {
+      const { runtime, authority } = await renewable();
+      authority.deciding = async () => {
+        delete authority.deciding;
+        authority.anonymous = false;
+        await expect(runtime.authorizeSpace({ space: groupSpace })).rejects.toMatchObject({ code: "Forbidden" });
+        authority.anonymous = true;
+      };
+      await expect(runtime.authorizeSpace({ space: groupSpace, wait: true })).rejects.toMatchObject({ code: "Forbidden" });
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
+    });
+  });
+
   it("a direct refusal fences an anonymous authorization already in flight", async () => {
     const { runtime, authority } = await setup();
     authority.deciding = async () => {

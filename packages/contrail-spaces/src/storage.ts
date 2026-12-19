@@ -1472,6 +1472,9 @@ export async function readSyncTail(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation" | "authorityDid">,
   direct: boolean,
+  /** Also read when the authority's own repo was certified read to the end
+   * at the processed revision (`AUTHORITY_TIME`), in the same query. */
+  certified = false,
 ) {
   const key = { spaceUri: watch.spaceUri, generation: watch.generation };
   const read = async () => {
@@ -1489,6 +1492,16 @@ export async function readSyncTail(
                 `SELECT repo_rev, repo_hash, policy_cid FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`,
               )
               .bind(watch.spaceUri, watch.generation),
+            ...(certified
+              ? [
+                  db
+                    .prepare(
+                      `SELECT ${AUTHORITY_TIME} AS synced_at FROM spaces_watches w
+                       WHERE w.space_uri = ? AND w.generation = ?`,
+                    )
+                    .bind(watch.spaceUri, watch.generation),
+                ]
+              : []),
           ]
         : [
             db
@@ -1523,6 +1536,8 @@ export async function readSyncTail(
     authority,
     states: direct ? states : null,
     clock: token,
+    /** When the authority's repo was certified read to the end, if it is. */
+    certifiedAt: certified && rows[5]?.[0]?.synced_at != null ? Number(rows[5][0].synced_at) : null,
     /** The policy the stored authority checkpoint was verified against, only
      * if that checkpoint is the one the authority's state names. */
     checkpointPolicy:

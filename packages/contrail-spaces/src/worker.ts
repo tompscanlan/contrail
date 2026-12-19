@@ -46,6 +46,8 @@ import {
   listRepoFailures,
   getAuthoritySyncedAt,
   markAuthoritySynced,
+  markAuthoritySyncedStatement,
+  readSyncTail,
   certifiedAuthority,
   loadAccessLease,
   loadReadGrant,
@@ -81,7 +83,7 @@ import {
   type SpaceSnapshot,
   type SpaceSnapshotInput,
 } from "./snapshot";
-import { anonymousFence, beginDirect, denyPublic, directEdition } from "./anonymous";
+import { anonymousFence, approveDirectStatement, beginDirect, denyPublic, directEdition } from "./anonymous";
 import { isSyncedSpacePolicy } from "./policy";
 
 /** One `readSpace` session: how many reads, and for how long. */
@@ -1707,6 +1709,41 @@ export function createSpacesWorker<
             }
           : {};
         let alreadyCaughtUp: Awaited<ReturnType<typeof certifiedAuthority>> | false = false;
+        // The authority just issued a credential at the revision already
+        // processed here, for a Space already public and whole, and its policy
+        // verified as the one this copy was checkpointed against: nothing was
+        // written since, so the listing and the repos need not be read again.
+        // Everything the approval stands on is read together, and the approval
+        // is still one statement that compares the clock, the denial count,
+        // this attempt and the policy. Anything less takes the full pass.
+        if (fence && existingWatch && existingWatch.status === "active" && existingWatch.publicRead &&
+            decision.publicRead && !existingWatch.rebuilding && !existingWatch.lastError &&
+            existingWatch.lastReconciledAt !== null && existingWatch.generation === watch.generation &&
+            existingWatch.policy === decision.policy && existingWatch.spaceRev !== null &&
+            existingWatch.spaceRev === transport.spaceRev) {
+          const proof = await readSyncTail(db, existingWatch, true, true);
+          const sameWatch = proof.watch;
+          if (sameWatch && sameWatch.status === "active" && !sameWatch.rebuilding && !sameWatch.lastError &&
+              sameWatch.generation === existingWatch.generation && sameWatch.spaceRev === existingWatch.spaceRev &&
+              sameWatch.publicRead && !proof.failures.length && proof.authority && !proof.authority.incomplete &&
+              proof.states!.every((state) => !state.incomplete) && proof.clock !== null &&
+              proof.certifiedAt !== null && proof.checkpointPolicy === cid) {
+            const approval = approveDirectStatement(db, parsed.uri, fence, proof.clock, cid, leaseExpiry);
+            await saveCredential(db, {
+              ...credential,
+              then: [
+                markAuthoritySyncedStatement(db, existingWatch, authorizedAt, transport.spaceRev!, proof.authority),
+                ...(approval ? [approval] : []),
+              ],
+            });
+            return {
+              space: parsed.uri,
+              generation: watch.generation,
+              accessExpiresAt: new Date(leaseExpiry).toISOString(),
+              unchanged: true,
+            };
+          }
+        }
         if (fence) {
           // Without a person nothing is read or asked between saving the
           // credential and making the watch active, so they commit together,
