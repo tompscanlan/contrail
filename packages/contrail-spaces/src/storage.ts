@@ -604,7 +604,12 @@ export async function updateWatch(
   alongside: Statement[] = [],
 ): Promise<void> {
   const statements = await updateWatchStatements(db, spaceUri, input);
-  if (!statements.length) return;
+  if (!statements.length) {
+    // A denial for a Space with no watch has nothing to guard. The caller's
+    // other statements were meant to commit with it: commit none of them.
+    if (alongside.length) throw new Error("Space watch update has nothing to commit with");
+    return;
+  }
   if (statements.length === 1 && !alongside.length) await statements[0].run();
   else await db.batch([...alongside, ...statements]);
 }

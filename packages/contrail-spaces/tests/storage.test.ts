@@ -78,6 +78,18 @@ describe("Spaces storage boundaries", () => {
     });
   });
 
+  it("commits nothing alongside a watch update that has nothing to guard", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, projection);
+    const marker = db
+      .prepare("INSERT INTO spaces_writer_clock (space_uri, generation, token) VALUES (?, 1, 'marker')")
+      .bind(space);
+    // No watch: a pause has no generation to deny, so there is nothing to commit with.
+    await updateWatch(db, space, { status: "paused" });
+    await expect(updateWatch(db, space, { status: "paused" }, [marker])).rejects.toThrow();
+    expect(await db.prepare("SELECT token FROM spaces_writer_clock").first()).toBeNull();
+  });
+
   it("returns false from advanceSpaceRev if CAS retries are exhausted without advancing", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
