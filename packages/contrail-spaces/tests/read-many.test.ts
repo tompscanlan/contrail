@@ -8,8 +8,9 @@ const select = (db: Database, n: number) => db.prepare("SELECT ? AS n").bind(n);
 describe("readMany", () => {
   it("reads together in one transaction on the SQLite adapter", async () => {
     const db = createSqliteDatabase(":memory:");
-    const readBatch = vi.spyOn(db, "readBatch" as never);
-    expect(await readMany(db, [select(db, 1), select(db, 2)])).toEqual([[{ n: 1 }], [{ n: 2 }]]);
+    const readBatch = vi.fn(db.readBatch!.bind(db));
+    const spied = { ...db, readBatch } as Database;
+    expect(await readMany(spied, [select(db, 1), select(db, 2)])).toEqual([[{ n: 1 }], [{ n: 2 }]]);
     expect(readBatch).toHaveBeenCalledTimes(1);
   });
 
@@ -30,8 +31,10 @@ describe("readMany", () => {
 
   it("does not hide an error of the read itself", async () => {
     const db = createSqliteDatabase(":memory:");
-    const failing = vi.spyOn(db, "readBatch" as never).mockRejectedValue(new Error("boom") as never);
-    await expect(readMany(db, [select(db, 1)])).rejects.toThrow("boom");
+    const failing = vi.fn(async () => {
+      throw new Error("boom");
+    });
+    await expect(readMany({ ...db, readBatch: failing } as Database, [select(db, 1)])).rejects.toThrow("boom");
     expect(failing).toHaveBeenCalledTimes(1);
   });
 
