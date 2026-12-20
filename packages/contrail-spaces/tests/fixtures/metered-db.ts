@@ -41,6 +41,9 @@ export function metered(raw: Database) {
         return statement[method](...args);
       };
     }
+    // A wrapper that hands statements on to `readBatch` keeps what the adapter
+    // asks of them (they are unwrapped again in `group`).
+    if (typeof statement._allSync === "function") wrapped._allSync = () => statement._allSync();
     inner.set(wrapped, statement);
     texts.set(wrapped, sql);
     return wrapped;

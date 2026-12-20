@@ -149,6 +149,46 @@ describe("isolated projection", () => {
     ).toEqual({ n: 0 });
   });
 
+  it("looks up the stored rows of a large write in batches of at most 50 statements", async () => {
+    const sqlite = createTestDb();
+    await initSchema(sqlite, config);
+    await initIsolatedProjection(sqlite, config);
+    // D1-shaped: no dialect, `batch` answers. Only batches of reads are noted.
+    const reads: number[] = [];
+    const sql = new WeakMap<object, string>();
+    const d1 = {
+      prepare: (text: string) => {
+        const statement = sqlite.prepare(text);
+        const wrap = (inner: typeof statement): typeof statement => {
+          const wrapped = {
+            bind: (...values: unknown[]) => wrap(inner.bind(...values)),
+            all: () => inner.all(),
+            first: () => inner.first(),
+            run: () => inner.run(),
+          } as typeof statement;
+          sql.set(wrapped, text);
+          return wrapped;
+        };
+        return wrap(statement);
+      },
+      batch: async (statements: { all(): Promise<unknown> }[]) => {
+        const results = [];
+        for (const statement of statements) results.push(await statement.all());
+        if (statements.every((statement) => /^\s*SELECT/i.test(sql.get(statement) ?? ""))) reads.push(statements.length);
+        return results;
+      },
+    } as unknown as ReturnType<typeof createTestDb>;
+    const space = "at:space/did:plc:alice/garden.atmo.circle/self";
+    // 40 URIs per lookup: 2,200 records need 55 lookups in one call.
+    const events = Array.from({ length: 2200 }, (_, n) => event({ space, rkey: `r${n}` }));
+    await ingestRecords(d1, events, config, { projection: createIsolatedProjection(scope(space)) });
+    expect(
+      (await sqlite.prepare("SELECT COUNT(*) AS n FROM isolated_records_note").first<{ n: number }>())?.n,
+    ).toBe(2200);
+    expect(reads.length).toBeGreaterThan(1);
+    expect(Math.max(...reads)).toBeLessThanOrEqual(50);
+  });
+
   it("searches when available and resolves references across writers without exposing counts", async () => {
     const db = createTestDb();
     await initIsolatedProjection(db, config);
