@@ -8,7 +8,7 @@ import {
   verifyRepoStarFull,
   type SpaceCommit,
 } from "@atproto/space";
-import { type DidString, type SpaceRefString } from "@atproto/syntax";
+import { isValidTid, type DidString, type SpaceRefString } from "@atproto/syntax";
 import {
   createIngestEvent,
   ingestRecords,
@@ -1285,7 +1285,9 @@ export class SpacesSyncEngine {
             !entry ||
             typeof entry !== "object" ||
             !DID_PATTERN.test(entry.repo) ||
-            !entry.spaceRev
+            !entry.spaceRev ||
+            typeof entry.spaceRev !== "string" ||
+            !isValidTid(entry.spaceRev)
           ) {
             throw new Error("Space authority returned an invalid writer entry");
           }

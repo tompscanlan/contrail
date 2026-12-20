@@ -1031,6 +1031,15 @@ describe("direct grants and verified checkpoints", () => {
     expect(allowHost).toHaveBeenCalledTimes(3);
   });
 
+  it("rejects a writer listing whose revision is not a TID, so no revision is compared by SQL text", async () => {
+    const { runtime, authority } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    authority.listing = (entry) =>
+      Response.json({ repos: [{ ...entry, spaceRev: "not-a-tid" }] });
+    await expect(runtime.authorizeSpace({ space: groupSpace, wait: true })).rejects.toBeTruthy();
+    expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
+  });
+
   describe("renewing an anonymous grant", () => {
     const listed = (requests: { url: URL }[]) =>
       requests.filter(({ url }) => /listWriters|getRepo/.test(url.pathname)).length;

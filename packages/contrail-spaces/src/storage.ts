@@ -1720,8 +1720,17 @@ export async function clearRepoFailure(
  * With `prevSpaceRev` this only succeeds when the notification directly
  * follows the checkpoint; `false` means updates in between were missed (or
  * CAS contention prevented confirming contiguity) and the caller must catch
- * up from the authority's writer listing. Revisions are compared here rather
- * than in SQL so database collation cannot reorder them. */
+ * up from the authority's writer listing.
+ *
+ * Space revisions are TIDs: 13 characters of one fixed alphabet, which sort
+ * by time. The contiguous path compares them here (`revBefore`). The plain
+ * path is one forward-only UPDATE that compares `(length, text)` in SQL, the
+ * same order as `revBefore`. That is only safe because TIDs are ASCII and the
+ * text comparison is a byte comparison (SQLite and D1 compare TEXT with
+ * BINARY collation unless a column says otherwise; these columns do not), so
+ * no collation can reorder them. A revision that is not a TID is not refused
+ * here: the writer listing rejects one (`reconcileSpace`), and the issued
+ * credential's is checked where checkLeases applies. */
 export async function advanceSpaceRev(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
