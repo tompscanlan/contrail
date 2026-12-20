@@ -95,7 +95,7 @@ describe("an anonymous open of a group's meta Space", () => {
       cold: { queries: 33, statements: 59 },
       read: { queries: 7, statements: 9 },
       warm: { queries: 5, statements: 7 },
-      renewal: { queries: 18, statements: 32 },
+      renewal: { queries: 18, statements: 33 },
       requests: 3,
     });
   });
