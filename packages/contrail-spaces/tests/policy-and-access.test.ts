@@ -37,7 +37,7 @@ import {
 import * as storage from "../src/storage";
 import { spaceProjectionKey } from "../src/uri";
 import { createSpacesWorker } from "../src/worker";
-import type { SpaceTypeConfig } from "../src/sync";
+import { WRITER_GC_WINDOW_MS, type SpaceTypeConfig } from "../src/sync";
 import type { AuthorityPolicyInput } from "../src/policy";
 import {
   isPolicyRead,
@@ -1056,6 +1056,25 @@ describe("direct grants and verified checkpoints", () => {
       expect(after?.edition).not.toBe(before?.edition);
       expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
       expect((await runtime.getSpaceRecord({ space: groupSpace, collection, uri })).record).toBeTruthy();
+    });
+
+    it("reads them when the last full pass is older than the window hosts may drop removed writers in", async () => {
+      const { runtime, requests, db } = await renewable();
+      await db
+        .prepare("UPDATE spaces_watches SET last_full_reconcile_at = ?")
+        .bind(Date.now() - WRITER_GC_WINDOW_MS - 60_000)
+        .run();
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      expect(listed(requests)).toBeGreaterThan(0);
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
+    });
+
+    it("reads them when the writers changed since the last approved edition", async () => {
+      const { runtime, requests, db } = await renewable();
+      await db.prepare("UPDATE spaces_writer_clock SET token = 'changed'").run();
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      expect(listed(requests)).toBeGreaterThan(0);
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
     });
 
     it("reads the listing and the repos when the host reports a newer revision", async () => {

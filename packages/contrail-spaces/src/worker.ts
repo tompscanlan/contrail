@@ -68,6 +68,7 @@ import {
   resolveSpacesSyncBudget,
   spaceTypePolicies,
   SpacesSyncEngine,
+  WRITER_GC_WINDOW_MS,
   SyncDeadlineExceededError,
   type CredentialRenewal,
   type NotificationRegistrationMode,
@@ -1720,9 +1721,15 @@ export function createSpacesWorker<
         // Everything the approval stands on is read together, and the approval
         // is still one statement that compares the clock, the denial count,
         // this attempt and the policy. Anything less takes the full pass.
+        // The last full pass must be within the window in which a host may
+        // have dropped a removed writer (a missed removal could not then be
+        // told from an unchanged revision), and the clock must still be the
+        // one the last approved edition was issued against.
         if (fence && existingWatch && existingWatch.status === "active" && existingWatch.publicRead &&
             decision.publicRead && !existingWatch.rebuilding && !existingWatch.lastError &&
             existingWatch.lastReconciledAt !== null && existingWatch.generation === watch.generation &&
+            existingWatch.lastFullReconcileAt !== null &&
+            authorizedAt - existingWatch.lastFullReconcileAt < WRITER_GC_WINDOW_MS &&
             existingWatch.policy === decision.policy && existingWatch.spaceRev !== null &&
             existingWatch.spaceRev === transport.spaceRev) {
           const proof = await readSyncTail(db, existingWatch, true, true);
@@ -1731,7 +1738,8 @@ export function createSpacesWorker<
               sameWatch.generation === existingWatch.generation && sameWatch.spaceRev === existingWatch.spaceRev &&
               sameWatch.publicRead && !proof.failures.length && proof.authority && !proof.authority.incomplete &&
               proof.states!.every((state) => !state.incomplete) && proof.clock !== null &&
-              proof.certifiedAt !== null && proof.checkpointPolicy === cid) {
+              proof.certifiedAt !== null && proof.checkpointPolicy === cid &&
+              proof.approvedToken === proof.clock) {
             const approval = approveDirectStatement(db, parsed.uri, fence, proof.clock, cid, leaseExpiry);
             await saveCredential(db, {
               ...credential,

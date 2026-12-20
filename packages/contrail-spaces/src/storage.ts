@@ -1470,6 +1470,10 @@ export async function readSyncTail(
                        WHERE w.space_uri = ? AND w.generation = ?`,
                     )
                     .bind(watch.spaceUri, watch.generation),
+                  // The writer clock the last approved edition stands on.
+                  db
+                    .prepare(`SELECT writer_token FROM spaces_direct_grants WHERE space_uri = ? AND generation = ?`)
+                    .bind(watch.spaceUri, watch.generation),
                 ]
               : []),
           ]
@@ -1508,6 +1512,8 @@ export async function readSyncTail(
     clock: token,
     /** When the authority's repo was certified read to the end, if it is. */
     certifiedAt: certified && rows[5]?.[0]?.synced_at != null ? Number(rows[5][0].synced_at) : null,
+    /** The writer clock token of the last approved edition, if any. */
+    approvedToken: certified && rows[6]?.[0]?.writer_token != null ? String(rows[6][0].writer_token) : null,
     /** The policy the stored authority checkpoint was verified against, only
      * if that checkpoint is the one the authority's state names. */
     checkpointPolicy:
